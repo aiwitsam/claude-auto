@@ -1,0 +1,17 @@
+# Runtime files (never commit these)
+context-status.json
+last-compact-time
+.context-warned
+
+# State directory contents (session-specific)
+state/
+
+# Logs
+logs/
+
+# Editor
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
