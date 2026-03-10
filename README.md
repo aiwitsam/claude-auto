@@ -228,6 +228,10 @@ It parses the wait time from the message (supporting hours, minutes, seconds, an
 
 ~/bin/
 └── claude-auto               # Main script (836 lines)
+
+# In the repo:
+claude-auto/
+└── tmux.conf                 # Tmux config (mouse scrolling) — installed to ~/.tmux.conf
 ```
 
 ## Requirements
@@ -237,6 +241,12 @@ It parses the wait time from the message (supporting hours, minutes, seconds, an
 - **tmux** (for interactive mode)
 - **jq** (for JSON parsing)
 - **notify-send** (optional, for desktop notifications)
+
+## Tmux scrolling
+
+claude-auto runs Claude Code inside tmux sessions. By default, tmux doesn't support mouse scrollback, which means you can't scroll through conversation history. The installer appends `set -g mouse on` to your `~/.tmux.conf` to fix this.
+
+If you prefer keyboard-only scrolling, use tmux copy mode: `Ctrl+B`, then `[` to enter scroll mode, and `q` to exit.
 
 ## Troubleshooting
 

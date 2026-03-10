@@ -72,6 +72,24 @@ cp "$SCRIPT_DIR/hooks/session-start.sh" "$CONF_DIR/hooks/"
 chmod +x "$CONF_DIR/statusline.sh" "$CONF_DIR/hooks/"*.sh
 ok "statusline.sh + hooks installed"
 
+# ── Tmux config ─────────────────────────────────────────────────────────────
+
+step "Installing tmux config (mouse scrolling)..."
+TMUX_GUARD="# claude-auto tmux config"
+if [[ -f "$HOME/.tmux.conf" ]] && grep -qF "$TMUX_GUARD" "$HOME/.tmux.conf" 2>/dev/null; then
+    ok "tmux config already installed in ~/.tmux.conf"
+elif [[ -f "$HOME/.tmux.conf" ]] && grep -q "set -g mouse on" "$HOME/.tmux.conf" 2>/dev/null; then
+    ok "mouse mode already enabled in ~/.tmux.conf (skipped)"
+else
+    echo "" >> "$HOME/.tmux.conf"
+    cat "$SCRIPT_DIR/tmux.conf" >> "$HOME/.tmux.conf"
+    ok "Appended mouse mode to ~/.tmux.conf"
+    # Reload tmux config if tmux is running
+    if command -v tmux &>/dev/null && tmux list-sessions &>/dev/null 2>&1; then
+        tmux source-file "$HOME/.tmux.conf" 2>/dev/null && ok "tmux config reloaded" || true
+    fi
+fi
+
 # ── Claude Code hooks ────────────────────────────────────────────────────────
 
 step "Registering Claude Code hooks..."
