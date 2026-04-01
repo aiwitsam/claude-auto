@@ -229,6 +229,93 @@ rotate_logs() {
     fi
 }
 
+# ─── Persistent Wake-Up Scheduling ──────────────────────────────────────────
+
+# Schedule a persistent resume command that survives process/terminal death.
+# Uses systemd-run (best), at (good), or nohup sleep (fallback).
+# Args: $1=session_name, $2=wait_seconds
+schedule_persistent_resume() {
+    local session_name="$1"
+    local wait_secs="$2"
+    local resume_cmd="tmux send-keys -t '$session_name' '$CLAUDE_BIN --continue' Enter"
+    local unit_name="claude-auto-resume-$(date +%s)"
+
+    # Try systemd-run --user (survives terminal close and WSL restart)
+    if command -v systemd-run &>/dev/null; then
+        if systemd-run --user --on-active="${wait_secs}s" \
+            --unit="$unit_name" --description="claude-auto resume" \
+            bash -c "$resume_cmd" 2>/dev/null; then
+            log "SCHEDULE: Persistent resume via systemd timer ($unit_name) in $(format_duration "$wait_secs")"
+            return 0
+        fi
+    fi
+
+    # Fallback: at command
+    if command -v at &>/dev/null; then
+        if echo "$resume_cmd" | at "now + $((wait_secs / 60)) minutes" 2>/dev/null; then
+            log "SCHEDULE: Persistent resume via at job in $(format_duration "$wait_secs")"
+            return 0
+        fi
+    fi
+
+    # Last resort: nohup sleep in background (survives terminal close, not reboot)
+    nohup bash -c "sleep $wait_secs && $resume_cmd" >> "$SESSION_LOG" 2>&1 &
+    disown
+    log "SCHEDULE: Persistent resume via nohup sleep (PID $!) in $(format_duration "$wait_secs")"
+    return 0
+}
+
+# Cancel any pending persistent resume for a session (call after successful resume)
+cancel_persistent_resume() {
+    local session_name="$1"
+    # Cancel systemd timers matching our pattern
+    local units
+    units=$(systemctl --user list-timers --all --no-legend 2>/dev/null \
+        | grep "claude-auto-resume" | awk '{print $NF}') || true
+    for unit in $units; do
+        systemctl --user stop "$unit" 2>/dev/null || true
+        log "SCHEDULE: Cancelled systemd timer $unit"
+    done
+}
+
+# ─── Stale Session Cleanup ──────────────────────────────────────────────────
+
+# Remove claude-auto tmux sessions where the inner process has exited.
+# Called once on startup to prevent session accumulation.
+cleanup_stale_sessions() {
+    local cleaned=0
+    while IFS= read -r session; do
+        local name
+        name=$(echo "$session" | cut -d: -f1)
+        [[ "$name" == *"$TMUX_PREFIX"* ]] || continue
+
+        # Check if any pane in this session still has a running process
+        local pane_count active_panes
+        pane_count=$(tmux list-panes -t "$name" -F '#{pane_pid}' 2>/dev/null | wc -l) || continue
+        active_panes=0
+        while IFS= read -r pid; do
+            # Check if the pane's process tree has a real command (not just shell idle)
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                # Check if any child of this pane is still doing work
+                local children
+                children=$(pgrep -P "$pid" 2>/dev/null | wc -l) || children=0
+                if (( children > 0 )); then
+                    active_panes=$(( active_panes + 1 ))
+                fi
+            fi
+        done < <(tmux list-panes -t "$name" -F '#{pane_pid}' 2>/dev/null)
+
+        if (( active_panes == 0 )); then
+            tmux kill-session -t "$name" 2>/dev/null || true
+            cleaned=$(( cleaned + 1 ))
+        fi
+    done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null || true)
+
+    if (( cleaned > 0 )); then
+        log "CLEANUP: Removed $cleaned stale tmux session(s)"
+    fi
+}
+
 # ─── Context Monitoring ──────────────────────────────────────────────────────
 
 # Check context window status from side-channel file written by statusline.sh
@@ -266,8 +353,8 @@ handle_context_check() {
     local mode="$1"    # "MONITOR" or "ATTACH"
     local target="$2"  # session name or pane target
 
-    check_context_status
-    local ctx_status=$?
+    local ctx_status=0
+    check_context_status || ctx_status=$?
 
     if (( ctx_status == 0 )); then
         # Critical — take action
@@ -450,13 +537,20 @@ monitor_session() {
                     log "MONITOR: Waiting $human_wait before auto-resume..."
                     notify "Claude Auto" "Rate limit hit. Auto-resuming in $human_wait (attempt $retries/$MAX_RETRIES)"
 
+                    # Schedule persistent fallback (survives if this process dies)
+                    schedule_persistent_resume "$session_name" "$wait_secs"
+
                     sleep "$wait_secs"
 
                     # Check session is still alive after sleep
                     if ! tmux has-session -t "$session_name" 2>/dev/null; then
                         log "MONITOR: Session ended during wait. Done."
+                        cancel_persistent_resume "$session_name"
                         return 0
                     fi
+
+                    # Cancel the persistent fallback — we're alive and handling it
+                    cancel_persistent_resume "$session_name"
 
                     # Wait for Claude to fully exit before resuming
                     # Give it a moment, then send the resume command
@@ -474,8 +568,8 @@ monitor_session() {
             fi
         fi
 
-        # Check context window status
-        handle_context_check "MONITOR" "$session_name"
+        # Check context window status (|| true: never kill monitor on context check failure)
+        handle_context_check "MONITOR" "$session_name" || true
 
         # Poll interval
         sleep 5
@@ -715,13 +809,20 @@ run_attach_mode() {
                     log "ATTACH: Waiting $human_wait before auto-resume..."
                     notify "Claude Auto (attach)" "Rate limit hit. Resuming in $human_wait (attempt $retries/$MAX_RETRIES)"
 
+                    # Schedule persistent fallback (survives if this process dies)
+                    schedule_persistent_resume "$target" "$wait_secs"
+
                     sleep "$wait_secs"
 
                     # Check pane still exists after sleep
                     if ! tmux display-message -t "$target" -p '#{pane_id}' &>/dev/null; then
                         log "ATTACH: Pane ended during wait. Done."
+                        cancel_persistent_resume "$target"
                         return 0
                     fi
+
+                    # Cancel the persistent fallback — we're alive and handling it
+                    cancel_persistent_resume "$target"
 
                     sleep 5
 
@@ -737,8 +838,8 @@ run_attach_mode() {
             fi
         fi
 
-        # Check context window status
-        handle_context_check "ATTACH" "$target"
+        # Check context window status (|| true: never kill monitor on context check failure)
+        handle_context_check "ATTACH" "$target" || true
 
         sleep 5
     done
@@ -757,6 +858,7 @@ main() {
     export SESSION_LOG
 
     rotate_logs
+    cleanup_stale_sessions
 
     # Handle our own flags
     case "${1:-}" in
