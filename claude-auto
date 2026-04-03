@@ -65,6 +65,21 @@ RATE_LIMIT_PATTERNS=(
     'overloaded'
 )
 
+# Claude output indicators — if a rate limit pattern matches but NONE of these
+# are present in the same chunk, it's likely user text, not a Claude rate limit.
+CLAUDE_OUTPUT_INDICATORS=(
+    '[Rr]esets? [0-9]'
+    '[Rr]esets? (at|in)'
+    '[Tt]ry again in [0-9]'
+    'hit your limit'
+    'You.ve hit your'
+    'rate-limit-options'
+    '[Ll]imit.*[Rr]esets'
+    '[Rr]esets? [0-9]+(am|pm|AM|PM)'
+    '[Uu]tilization.*[Rr]esets'
+    '[Oo]verloaded.*([Tt]ry|[Rr]etry|later)'
+)
+
 # ─── Load config ────────────────────────────────────────────────────────────
 
 load_config() {
@@ -113,14 +128,31 @@ notify() {
     log "NOTIFY: $title — $body"
 }
 
-# Check if text matches any rate limit pattern
+# Check if text matches a rate limit pattern AND looks like Claude output.
+# Prevents false positives from user messages that mention "rate limit" etc.
 matches_rate_limit() {
     local text="$1"
+    local matched_pattern=false
+
     for pattern in "${RATE_LIMIT_PATTERNS[@]}"; do
         if echo "$text" | grep -qE "$pattern"; then
+            matched_pattern=true
+            break
+        fi
+    done
+
+    if ! $matched_pattern; then
+        return 1
+    fi
+
+    # Require at least one Claude output indicator to confirm it's a real rate limit
+    for indicator in "${CLAUDE_OUTPUT_INDICATORS[@]}"; do
+        if echo "$text" | grep -qE "$indicator"; then
             return 0
         fi
     done
+
+    # Pattern matched but no Claude indicator — likely user text, skip it
     return 1
 }
 
@@ -237,8 +269,9 @@ rotate_logs() {
 schedule_persistent_resume() {
     local session_name="$1"
     local wait_secs="$2"
-    local resume_cmd="tmux send-keys -t '$session_name' '$CLAUDE_BIN --continue' Enter"
-    local unit_name="claude-auto-resume-$(date +%s)"
+    local resume_cmd="tmux send-keys -t '$session_name' Escape; sleep 1; tmux send-keys -t '$session_name' Escape; sleep 2; tmux send-keys -t '$session_name' '$CLAUDE_BIN --continue' Enter"
+    # Embed session name in unit so cancel can scope to this session only
+    local unit_name="claude-auto-resume-${session_name}-$(date +%s)"
 
     # Try systemd-run --user (survives terminal close and WSL restart)
     if command -v systemd-run &>/dev/null; then
@@ -265,13 +298,13 @@ schedule_persistent_resume() {
     return 0
 }
 
-# Cancel any pending persistent resume for a session (call after successful resume)
+# Cancel any pending persistent resume for a specific session (not all sessions)
 cancel_persistent_resume() {
     local session_name="$1"
-    # Cancel systemd timers matching our pattern
+    # Only cancel systemd timers that match THIS session's name
     local units
     units=$(systemctl --user list-timers --all --no-legend 2>/dev/null \
-        | grep "claude-auto-resume" | awk '{print $NF}') || true
+        | grep "claude-auto-resume-${session_name}" | awk '{print $NF}') || true
     for unit in $units; do
         systemctl --user stop "$unit" 2>/dev/null || true
         log "SCHEDULE: Cancelled systemd timer $unit"
@@ -552,9 +585,22 @@ monitor_session() {
                     # Cancel the persistent fallback — we're alive and handling it
                     cancel_persistent_resume "$session_name"
 
-                    # Wait for Claude to fully exit before resuming
-                    # Give it a moment, then send the resume command
-                    sleep 5
+                    # Dismiss any active interactive picker (e.g. /rate-limit-options)
+                    # before sending the resume command
+                    sleep 2
+                    tmux send-keys -t "$session_name" Escape
+                    sleep 1
+                    tmux send-keys -t "$session_name" Escape
+                    sleep 2
+
+                    # Verify the prompt is ready (look for ❯ in last line)
+                    local pane_line
+                    pane_line=$(tmux capture-pane -t "$session_name" -p -S -1 2>/dev/null) || true
+                    if echo "$pane_line" | grep -q '❯\|>\|⏵'; then
+                        log "MONITOR: Prompt detected, sending resume"
+                    else
+                        log "MONITOR: WARNING — prompt not detected ('$pane_line'), sending resume anyway"
+                    fi
 
                     log "MONITOR: Sending resume command ($CLAUDE_BIN --continue)"
                     tmux send-keys -t "$session_name" "$CLAUDE_BIN --continue" Enter
@@ -824,7 +870,21 @@ run_attach_mode() {
                     # Cancel the persistent fallback — we're alive and handling it
                     cancel_persistent_resume "$target"
 
-                    sleep 5
+                    # Dismiss any active interactive picker (e.g. /rate-limit-options)
+                    sleep 2
+                    tmux send-keys -t "$target" Escape
+                    sleep 1
+                    tmux send-keys -t "$target" Escape
+                    sleep 2
+
+                    # Verify the prompt is ready
+                    local pane_line
+                    pane_line=$(tmux capture-pane -t "$target" -p -S -1 2>/dev/null) || true
+                    if echo "$pane_line" | grep -q '❯\|>\|⏵'; then
+                        log "ATTACH: Prompt detected, sending resume"
+                    else
+                        log "ATTACH: WARNING — prompt not detected ('$pane_line'), sending resume anyway"
+                    fi
 
                     log "ATTACH: Sending resume command ($CLAUDE_BIN --continue)"
                     tmux send-keys -t "$target" "$CLAUDE_BIN --continue" Enter
