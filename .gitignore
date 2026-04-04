@@ -8,3 +8,10 @@ last-compact-time
 
 # Session logs (26MB+)
 logs/
+
+# Standard exclusions
+.env
+.venv/
+node_modules/
+*.pyc
+__pycache__/
