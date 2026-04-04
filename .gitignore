@@ -1,0 +1,10 @@
+# Runtime state files
+context-status*.json
+state/compact-count-*
+state/context-history.json
+state/current-task.md
+state/security-alert.md
+last-compact-time
+
+# Session logs (26MB+)
+logs/
