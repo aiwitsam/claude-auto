@@ -249,13 +249,24 @@ format_duration() {
     fi
 }
 
-# Rotate logs — keep only LOG_RETENTION most recent
+# Rotate logs — keep only LOG_RETENTION most recent of each type
 rotate_logs() {
-    local count
-    count=$(find "$LOG_DIR" -maxdepth 1 -name '*.log' -type f 2>/dev/null | wc -l)
-    if (( count > LOG_RETENTION )); then
-        local to_remove=$(( count - LOG_RETENTION ))
-        find "$LOG_DIR" -maxdepth 1 -name '*.log' -type f -printf '%T+ %p\n' 2>/dev/null \
+    # Rotate session control logs (YYYYMMDD-HHMMSS.log)
+    local control_logs
+    control_logs=$(find "$LOG_DIR" -maxdepth 1 -name '*.log' ! -name '*-output.log' -type f 2>/dev/null | wc -l)
+    if (( control_logs > LOG_RETENTION )); then
+        local to_remove=$(( control_logs - LOG_RETENTION ))
+        find "$LOG_DIR" -maxdepth 1 -name '*.log' ! -name '*-output.log' -type f -printf '%T+ %p\n' 2>/dev/null \
+            | sort | head -n "$to_remove" | awk '{print $2}' \
+            | xargs rm -f 2>/dev/null || true
+    fi
+
+    # Rotate capture logs (YYYYMMDD-HHMMSS-output.log) — these can be large
+    local capture_logs
+    capture_logs=$(find "$LOG_DIR" -maxdepth 1 -name '*-output.log' -type f 2>/dev/null | wc -l)
+    if (( capture_logs > LOG_RETENTION )); then
+        local to_remove=$(( capture_logs - LOG_RETENTION ))
+        find "$LOG_DIR" -maxdepth 1 -name '*-output.log' -type f -printf '%T+ %p\n' 2>/dev/null \
             | sort | head -n "$to_remove" | awk '{print $2}' \
             | xargs rm -f 2>/dev/null || true
     fi
@@ -398,6 +409,11 @@ handle_context_check() {
         case "$CONTEXT_ACTION" in
             compact)
                 log "$mode: Sending /compact to $target"
+                # Dismiss any active interactive picker before sending /compact
+                tmux send-keys -t "$target" Escape
+                sleep 1
+                tmux send-keys -t "$target" Escape
+                sleep 1
                 tmux send-keys -t "$target" "/compact" Enter
                 notify "Claude Auto" "Context at ${used_pct}% — sent /compact"
                 # Reset warn flag so we re-warn after compaction if needed
@@ -502,17 +518,40 @@ run_interactive_mode() {
     echo ""
     echo "Monitoring for rate limits in background..."
 
-    # Background monitor process
-    monitor_session "$session_name" "$capture_file" "$@" &
-    local monitor_pid=$!
+    # Background monitor with respawn loop — restarts if monitor crashes
+    local respawn_count=0
+    local max_respawns=3
 
-    # If we're in a terminal, attach to the tmux session
-    if [[ -t 0 && -t 1 ]]; then
-        tmux attach -t "$session_name" 2>/dev/null || true
-    fi
+    while (( respawn_count <= max_respawns )); do
+        monitor_session "$session_name" "$capture_file" "$@" &
+        local monitor_pid=$!
 
-    # Wait for monitor to finish (it exits when tmux session ends or max retries hit)
-    wait "$monitor_pid" 2>/dev/null || true
+        # If we're in a terminal, attach to the tmux session (first iteration only)
+        if [[ -t 0 && -t 1 ]] && (( respawn_count == 0 )); then
+            tmux attach -t "$session_name" 2>/dev/null || true
+        fi
+
+        # Wait for monitor to finish
+        wait "$monitor_pid" 2>/dev/null
+        local exit_code=$?
+
+        # If tmux session is gone, clean exit — no respawn needed
+        if ! tmux has-session -t "$session_name" 2>/dev/null; then
+            log "WATCHDOG: Session ended, monitor exiting cleanly"
+            break
+        fi
+
+        # Session alive but monitor died — respawn
+        respawn_count=$(( respawn_count + 1 ))
+        if (( respawn_count > max_respawns )); then
+            log "WATCHDOG: Max respawns ($max_respawns) reached. Giving up."
+            notify "Claude Auto" "CRITICAL: Monitor failed to stay alive after $max_respawns respawns. Session: $session_name"
+            break
+        fi
+        log "WATCHDOG: Monitor died (exit $exit_code), respawning ($respawn_count/$max_respawns)"
+        notify "Claude Auto" "Monitor crashed, respawning ($respawn_count/$max_respawns). Session: $session_name"
+        sleep $(( respawn_count * 5 ))
+    done
 }
 
 monitor_session() {
@@ -521,6 +560,7 @@ monitor_session() {
     shift 2
     local retries=0
     local last_size=0
+    local last_rate_limit_ts=0
 
     while true; do
         # Check if tmux session still exists
@@ -546,6 +586,14 @@ monitor_session() {
                 clean_content=$(echo "$new_content" | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' 2>/dev/null) || clean_content="$new_content"
 
                 if matches_rate_limit "$clean_content"; then
+                    # Reset retry counter if >2h since last rate limit (time-separated events)
+                    local now
+                    now=$(date +%s)
+                    if (( last_rate_limit_ts > 0 && (now - last_rate_limit_ts) > 7200 )); then
+                        log "MONITOR: >2h since last rate limit, resetting retry counter (was $retries)"
+                        retries=0
+                    fi
+                    last_rate_limit_ts=$now
                     retries=$(( retries + 1 ))
                     log "MONITOR: Rate limit detected! (retry $retries/$MAX_RETRIES)"
                     log "MONITOR: Matched text: $(echo "$clean_content" | grep -iE "$(IFS='|'; echo "${RATE_LIMIT_PATTERNS[*]}")" | head -3)"
@@ -607,8 +655,37 @@ monitor_session() {
 
                     notify "Claude Auto" "Auto-resumed! Session: $session_name (attempt $retries/$MAX_RETRIES)"
 
+                    # Verify Claude actually resumed by checking for new output
+                    sleep 5
+                    local verify_start verify_size
+                    verify_start=$(date +%s)
+                    verify_size=$(stat -c%s "$capture_file" 2>/dev/null || echo "0")
+                    local resume_confirmed=false
+
+                    while (( $(date +%s) - verify_start < 30 )); do
+                        sleep 5
+                        local check_size
+                        check_size=$(stat -c%s "$capture_file" 2>/dev/null || echo "0")
+                        if (( check_size > verify_size + 50 )); then
+                            resume_confirmed=true
+                            log "MONITOR: Resume verified — new output detected"
+                            break
+                        fi
+                    done
+
+                    if ! $resume_confirmed; then
+                        log "MONITOR: WARNING — resume not confirmed (no new output after 30s)"
+                        notify "Claude Auto" "Resume may have failed. Retrying. Session: $session_name"
+                        # Retry: Escape + resume one more time
+                        tmux send-keys -t "$session_name" Escape
+                        sleep 1
+                        tmux send-keys -t "$session_name" Escape
+                        sleep 2
+                        tmux send-keys -t "$session_name" "$CLAUDE_BIN --continue" Enter
+                        log "MONITOR: Sent retry resume after verification failure"
+                    fi
+
                     # Reset size tracking for fresh output
-                    sleep 3
                     last_size=$(stat -c%s "$capture_file" 2>/dev/null || echo "0")
                 fi
             fi
@@ -891,8 +968,36 @@ run_attach_mode() {
 
                     notify "Claude Auto (attach)" "Auto-resumed! Pane: $target (attempt $retries/$MAX_RETRIES)"
 
+                    # Verify Claude actually resumed by checking for new output
+                    sleep 5
+                    local verify_start verify_size
+                    verify_start=$(date +%s)
+                    verify_size=$(stat -c%s "$capture_file" 2>/dev/null || echo "0")
+                    local resume_confirmed=false
+
+                    while (( $(date +%s) - verify_start < 30 )); do
+                        sleep 5
+                        local check_size
+                        check_size=$(stat -c%s "$capture_file" 2>/dev/null || echo "0")
+                        if (( check_size > verify_size + 50 )); then
+                            resume_confirmed=true
+                            log "ATTACH: Resume verified — new output detected"
+                            break
+                        fi
+                    done
+
+                    if ! $resume_confirmed; then
+                        log "ATTACH: WARNING — resume not confirmed (no new output after 30s)"
+                        notify "Claude Auto (attach)" "Resume may have failed. Retrying. Pane: $target"
+                        tmux send-keys -t "$target" Escape
+                        sleep 1
+                        tmux send-keys -t "$target" Escape
+                        sleep 2
+                        tmux send-keys -t "$target" "$CLAUDE_BIN --continue" Enter
+                        log "ATTACH: Sent retry resume after verification failure"
+                    fi
+
                     # Reset size tracking
-                    sleep 3
                     last_size=$(stat -c%s "$capture_file" 2>/dev/null || echo "0")
                 fi
             fi
