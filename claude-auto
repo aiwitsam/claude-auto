@@ -5,6 +5,7 @@
 #        claude-auto --dry-run               (simulate rate limit detection)
 #        claude-auto --test-notify           (test desktop notifications)
 #        claude-auto --status                (show active tmux sessions)
+#        claude-auto --health                (health report with event history)
 
 set -euo pipefail
 
@@ -798,6 +799,152 @@ show_status() {
     fi
 }
 
+# ─── Health Check ────────────────────────────────────────────────────────────
+
+show_health() {
+    echo "=== claude-auto health report ==="
+    echo ""
+
+    # Gather all session control logs (not output logs)
+    local log_files
+    log_files=$(find "$LOG_DIR" -maxdepth 1 -name '*.log' ! -name '*-output.log' -type f 2>/dev/null | sort -r)
+
+    if [[ -z "$log_files" ]]; then
+        echo "  No session logs found. Nothing to report."
+        return 0
+    fi
+
+    local total_sessions=0
+    local total_rate_limits=0
+    local total_resumes_sent=0
+    local total_resumes_verified=0
+    local total_resumes_failed=0
+    local total_watchdog_respawns=0
+    local total_retry_resets=0
+    local total_aborts=0
+    local total_false_positives=0
+
+    while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        total_sessions=$(( total_sessions + 1 ))
+        local content
+        content=$(cat "$f" 2>/dev/null) || continue
+
+        total_rate_limits=$(( total_rate_limits + $(echo "$content" | grep -c "Rate limit detected" || true) ))
+        total_resumes_sent=$(( total_resumes_sent + $(echo "$content" | grep -c "Sending resume command" || true) ))
+        total_resumes_verified=$(( total_resumes_verified + $(echo "$content" | grep -c "Resume verified" || true) ))
+        total_resumes_failed=$(( total_resumes_failed + $(echo "$content" | grep -c "resume not confirmed" || true) ))
+        total_watchdog_respawns=$(( total_watchdog_respawns + $(echo "$content" | grep -c "WATCHDOG.*respawning" || true) ))
+        total_retry_resets=$(( total_retry_resets + $(echo "$content" | grep -c "resetting retry counter" || true) ))
+        total_aborts=$(( total_aborts + $(echo "$content" | grep -c "Aborting\|Max retries\|Max respawns" || true) ))
+    done <<< "$log_files"
+
+    # Calculate success rate
+    local resume_success_pct="N/A"
+    if (( total_resumes_sent > 0 )); then
+        if (( total_resumes_verified > 0 )); then
+            resume_success_pct="$(( total_resumes_verified * 100 / total_resumes_sent ))%"
+        elif (( total_resumes_failed == 0 )); then
+            # Pre-Sprint 2 logs: no verification data yet
+            resume_success_pct="unknown (pre-verification)"
+        else
+            resume_success_pct="$(( (total_resumes_sent - total_resumes_failed) * 100 / total_resumes_sent ))%"
+        fi
+    fi
+
+    # Overall health grade
+    local grade="A"
+    local grade_reason="all systems nominal"
+    if (( total_aborts > 2 )); then
+        grade="D"; grade_reason="$total_aborts aborts — sessions dying frequently"
+    elif (( total_watchdog_respawns > 2 )); then
+        grade="C"; grade_reason="$total_watchdog_respawns watchdog respawns — monitor instability"
+    elif (( total_resumes_failed > 1 )); then
+        grade="C"; grade_reason="$total_resumes_failed resume verification failures"
+    elif (( total_aborts > 0 )); then
+        grade="B"; grade_reason="$total_aborts abort(s) — check logs"
+    elif (( total_resumes_failed > 0 )); then
+        grade="B"; grade_reason="$total_resumes_failed resume verification failure(s)"
+    fi
+
+    echo "  Grade: $grade — $grade_reason"
+    echo ""
+    echo "  Sessions tracked:     $total_sessions"
+    echo "  Rate limits detected: $total_rate_limits"
+    echo "  Resumes sent:         $total_resumes_sent"
+    echo "  Resumes verified:     $total_resumes_verified"
+    echo "  Resume failures:      $total_resumes_failed"
+    echo "  Watchdog respawns:    $total_watchdog_respawns"
+    echo "  Retry counter resets: $total_retry_resets"
+    echo "  Aborts (gave up):     $total_aborts"
+    echo "  Resume success rate:  $resume_success_pct"
+    echo ""
+
+    # Active session check
+    local active_sessions
+    active_sessions=$(tmux list-sessions 2>/dev/null | grep -c "$TMUX_PREFIX" || true)
+    echo "  Active sessions now:  $active_sessions"
+
+    # Check for sessions without active log writes (stale detection)
+    local stale_sessions=0
+    local stale_list=""
+    while IFS= read -r sess_name; do
+        [[ -z "$sess_name" ]] && continue
+        # Extract session ID from name (e.g., claude-auto-20260403-164219 -> 20260403-164219)
+        local sid="${sess_name#${TMUX_PREFIX}-}"
+        local log_file="$LOG_DIR/${sid}.log"
+        if [[ -f "$log_file" ]]; then
+            local log_age
+            log_age=$(( $(date +%s) - $(stat -c%Y "$log_file" 2>/dev/null || echo 0) ))
+            # If log hasn't been written in >10 minutes and session is alive, monitor may be dead
+            if (( log_age > 600 )); then
+                stale_sessions=$(( stale_sessions + 1 ))
+                stale_list+="    $sess_name (log stale ${log_age}s)\n"
+            fi
+        else
+            # No log file at all — session was likely started manually
+            stale_sessions=$(( stale_sessions + 1 ))
+            stale_list+="    $sess_name (no monitor log)\n"
+        fi
+    done < <(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep "$TMUX_PREFIX" || true)
+
+    if (( active_sessions > 0 )); then
+        if (( stale_sessions > 0 )); then
+            echo "  WARNING: $stale_sessions session(s) may lack active monitoring:"
+            echo -e "$stale_list"
+        else
+            echo "  All active sessions have recent log activity"
+        fi
+    fi
+
+    # Disk usage for logs
+    local log_size
+    log_size=$(du -sh "$LOG_DIR" 2>/dev/null | awk '{print $1}')
+    echo "  Log directory size:   ${log_size:-unknown}"
+    echo ""
+
+    # Recent events (last 8 significant events from control logs only)
+    echo "  === Recent events ==="
+    local control_logs
+    control_logs=$(find "$LOG_DIR" -maxdepth 1 -name '*.log' ! -name '*-output.log' -type f 2>/dev/null)
+    local event_count=0
+    if [[ -n "$control_logs" ]]; then
+        local events
+        events=$(echo "$control_logs" | xargs grep -h \
+            "Rate limit\|Resume verified\|resume not confirmed\|WATCHDOG\|Aborting\|Max retries\|resetting retry\|Sent retry resume" \
+            2>/dev/null | sort -r | head -8) || true
+        if [[ -n "$events" ]]; then
+            while IFS= read -r line; do
+                echo "    $line"
+                event_count=$(( event_count + 1 ))
+            done <<< "$events"
+        fi
+    fi
+    if (( event_count == 0 )); then
+        echo "    (no significant events in logs)"
+    fi
+}
+
 # ─── Attach Mode (monitor existing tmux pane) ─────────────────────────────
 
 run_attach_mode() {
@@ -1040,6 +1187,10 @@ main() {
             show_status
             return 0
             ;;
+        --health)
+            show_health
+            return 0
+            ;;
         --attach)
             run_attach_mode "${2:-}"
             return $?
@@ -1055,6 +1206,7 @@ Usage:
   claude-auto --dry-run                Test rate limit detection & parsing
   claude-auto --test-notify            Test desktop notifications
   claude-auto --status                 Show active sessions, context %, & logs
+  claude-auto --health                 Health report: resume success rate, watchdog, events
   claude-auto --help                   This help message
 
 Claude binary: $CLAUDE_BIN
